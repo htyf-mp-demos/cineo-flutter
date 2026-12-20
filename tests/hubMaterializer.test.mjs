@@ -1,0 +1,25 @@
+import {test} from 'node:test';import assert from 'node:assert/strict';import {createHash} from 'node:crypto';
+import {HubRemoteStore,HubPullEngine} from '../src/core/hubPull.ts';import {HubOutboxStore} from '../src/core/hubOutbox.ts';import {HubLocalMaterializer} from '../src/core/hubMaterializer.ts';import {SourceStore} from '../src/core/sourceStore.ts';import {MediaStore} from '../src/core/mediaStore.ts';import {hubSourceKey,hubMediaKey} from '../src/core/hubSync.ts';import {HubApiError} from '../src/core/hubApi.ts';
+const sha=value=>createHash('sha256').update(value).digest('hex');const env=(entity,key,time,payload,deleted=false)=>({entity,key,updated_at:time,deleted,payload,device_id:'remote'});
+const setup=()=>{const values=new Map(),store={getString:key=>values.get(key),set:(key,value)=>values.set(key,value)},sources=new SourceStore(store),media=new MediaStore(store),remote=new HubRemoteStore(store),outbox=new HubOutboxStore(store);return {values,sources,media,remote,outbox,materializer:new HubLocalMaterializer(sources,media,sha)};};
+test('远端收藏和观看记录可映射到已有来源，并且重放幂等',async()=>{
+ const ctx=setup(),source={id:'local',name:'资源站',type:'macCmsApi',baseUrl:'https://example.test/api',enabled:true};ctx.sources.save(source);const key=hubMediaKey(hubSourceKey(source.baseUrl,sha),'42');
+ const records=[env('favorite',key,10,{title:'跨端影片',category:'电影',added_at:9}),env('history',key,11,{title:'跨端影片',position_ms:42000,duration_ms:180000}),env('progress',key,11,{title:'跨端影片',position_ms:42000,duration_ms:180000})];
+ const api={pull:async()=>({items:records,next_seq:3,generation:1}),rebuild:async()=>({}),settings:async()=>({})},engine=new HubPullEngine(ctx.remote,ctx.outbox,api,async()=>true,ctx.materializer,async()=>{});await engine.pull();
+ assert.equal(ctx.media.favorites().length,1);assert.equal(ctx.media.favorites()[0].title,'跨端影片');assert.equal(ctx.media.history().length,1);assert.equal(ctx.media.history()[0].value.positionMs,42000);assert.equal(ctx.media.history()[0].media.sourceId,'local');
+ const before=JSON.stringify([ctx.media.favorites(),ctx.media.history()]);await ctx.materializer.apply({changes:[],missing:[],mediaRecords:ctx.remote.snapshot().records.filter(item=>item.entity!=='site'),rebuilt:false});assert.equal(JSON.stringify([ctx.media.favorites(),ctx.media.history()]),before);
+});
+test('远端站点与剧集建立关联，未知站点类型不可用但原始记录保留',async()=>{
+ const ctx=setup(),key='known-source',mediaKey=hubMediaKey(key,'vod:9','线路 A',2),site={name:'云站',api:'https://cloud.test/api',site_type:'maccms',enabled:true},records=[env('site',key,1,site),env('progress',mediaKey,2,{title:'云剧',position_ms:900,duration_ms:5000}),env('site','future',3,{name:'未来站',api:'https://future.test/api',site_type:'new-protocol'})];
+ const api={pull:async()=>({items:records,next_seq:3,generation:1}),rebuild:async()=>({}),settings:async()=>({})};await new HubPullEngine(ctx.remote,ctx.outbox,api,async()=>true,ctx.materializer,async()=>{}).pull();
+ assert.equal(ctx.sources.list().length,1);assert.equal(ctx.sources.list()[0].externalId,key);assert.equal(ctx.media.history()[0].value.episodeLabel,'线路 A');assert.equal(ctx.media.history()[0].value.episodeNumber,2);assert.equal(ctx.media.history()[0].media.remoteId,'vod:9');assert.equal(ctx.remote.snapshot().records.find(item=>item.key==='future').payload.site_type,'new-protocol');
+});
+test('重建缺失站点和媒体时按墓碑移除，保留本机无关资料',async()=>{
+ const ctx=setup(),siteKey='cloud',mediaKey=hubMediaKey(siteKey,'42');let round=0;const api={pull:async()=>{if(round++===0)return {items:[env('site',siteKey,1,{name:'云站',api:'https://cloud.test/api'}),env('favorite',mediaKey,2,{title:'云片',added_at:2})],next_seq:2,generation:1};throw new HubApiError(40900,'resync');},rebuild:async()=>({items:[],next_seq:3,generation:2}),settings:async()=>({})};
+ const engine=new HubPullEngine(ctx.remote,ctx.outbox,api,async()=>true,ctx.materializer,async()=>{});await engine.pull();assert.equal(ctx.media.favorites().length,1);await engine.pull();assert.equal(ctx.sources.list().length,0);assert.equal(ctx.media.favorites().length,0);
+});
+test('应用时崩溃后重放日志完成媒体写入，不重复站点',async()=>{
+ const ctx=setup(),sourceKey='cloud',key=hubMediaKey(sourceKey,'42');let fail=true;const delegate=ctx.materializer,materializer={apply:async batch=>{if(fail){fail=false;ctx.sources.applyHubSites(batch.changes,batch.missing,sha);throw new Error('interrupted');}return delegate.apply(batch);}};
+ const api={pull:async cursor=>({items:cursor?[]:[env('site',sourceKey,1,{name:'站',api:'https://cloud.test'}),env('favorite',key,2,{title:'片'})],next_seq:2,generation:1}),rebuild:async()=>({}),settings:async()=>({})};const engine=new HubPullEngine(ctx.remote,ctx.outbox,api,async()=>true,materializer,async()=>{});
+ await assert.rejects(engine.pull(),/interrupted/);assert.equal(ctx.sources.list().length,1);assert.ok(ctx.remote.snapshot().pending);await engine.pull();assert.equal(ctx.sources.list().length,1);assert.equal(ctx.media.favorites().length,1);assert.equal(ctx.remote.snapshot().pending,null);
+});
